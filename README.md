@@ -4,6 +4,8 @@
 
 **Review pull requests with the surrounding code in view.** Open a GitHub PR, read its diff alongside the repository, and select **Code Review this PR**. Repo Surgeon gives the model the PR title, description, pinned diff and relevant source excerpts so you can judge whether the change solves the stated problem and where it needs work.
 
+[Add RepoSurgeon to a GitHub repository](https://github.com/apps/reposurgeon/installations/new). Select your personal account and choose **Only select repositories**. The fix bot uses PR conversation commands to preview, approve and publish a tested suggestion. [Bot setup and commands](docs/learning/approved-fix-bot.md).
+
 ## Inside the workspace
 
 - **Read the change.** Import a public GitHub repository, browse open or closed pull requests, and switch between unified and side-by-side diffs.
@@ -16,7 +18,7 @@ Repo Surgeon's Python **FastMCP** tools let the read-only agent list visible pat
 
 Choose **DeepSeek V3.2** (`deepseek/deepseek-v3.2`, default) or **DeepSeek V4 Flash** (`deepseek/deepseek-v4-flash`, budget) in the composer. Live requests send selected repository context to OpenRouter using a backend-only key. Explicit simulation lets you try the interface without spending credits. [Model setup and context limits](docs/learning/pr-code-reviews.md).
 
-Reviews are advisory. The review action reads source and saves the response to your session. Running tests, approving a fix and publishing a commit are separate operations outside this release's review flow.
+Reviews are advisory. The review action reads source and saves the response to your session. For a GitHub inline suggestion, the optional [owner-approved fix bot](docs/learning/approved-fix-bot.md) can test the change and publish a commit to a dedicated branch after separate approval and Apply commands.
 
 ## Access modes and authentication foundation
 
