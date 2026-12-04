@@ -16,6 +16,7 @@ from typing import Any
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import RedirectResponse
 
 from repo_surgeon.application.fix_suggestion import FixError, source_path
 from repo_surgeon.application.redaction import redact_text
@@ -23,9 +24,9 @@ from repo_surgeon.application.repository_files import RepositoryFileError
 from repo_surgeon.fix_bot import FixBot
 from repo_surgeon.infrastructure.github_app import GitHubAppError, GitHubAppInstallation
 from repo_surgeon.infrastructure.github_import import GitHubImportError
-from repo_surgeon.settings import Settings
+from repo_surgeon.settings import GitHubAppSettings, Settings
 
-PREVIEW = re.compile(r"/repo-surgeon preview ([1-9][0-9]{0,18})")
+PREVIEW = re.compile(r"/repo-surgeon preview ([1-9][0-9]{0,18})(?: ([A-Za-z0-9_./-]{1,256}))?")
 APPLY = re.compile(
     r"/repo-surgeon apply [a-f0-9]{64} repo-surgeon/fix-[0-9]+-[a-f0-9]{16} "
     r"([1-9][0-9]{0,18}) ([1-9][0-9]{0,18})"
@@ -62,9 +63,20 @@ def owner_job(event: dict[str, Any], repository: int, installation: int) -> Job 
 async def deliver(bot: FixBot, job: Job, image: str, test: str, db_path: Path) -> None:
     read = await bot.app.access_token(bot.client, permission="pull_requests")
     name, _, _ = await bot.target(job.pull, read)
+    if not PREVIEW.fullmatch(job.body):
+        with closing(sqlite3.connect(db_path)) as db:
+            row = db.execute(
+                "SELECT test FROM previews WHERE digest=?", (job.body.split()[2],)
+            ).fetchone()
+        if row:
+            test = row[0]
     try:
         if preview := PREVIEW.fullmatch(job.body):
-            fix = await bot.preview(job.pull, int(preview[1]), image, test)
+            selected = source_path(preview[2]) if preview[2] else test
+            fix = await bot.preview(job.pull, int(preview[1]), image, selected)
+            with closing(sqlite3.connect(db_path)) as db:
+                db.execute("INSERT OR IGNORE INTO previews VALUES (?,?)", (fix.digest, selected))
+                db.commit()
             output = fix.preview_text
             # An arbitrary source line cannot close this Markdown block.
             longest = max((len(run) for run in re.findall(r"`+", output)), default=0)
@@ -111,18 +123,36 @@ async def deliver(bot: FixBot, job: Job, image: str, test: str, db_path: Path) -
 def create_app() -> FastAPI:
     settings = Settings()
     config = settings.github_app
-    if config is None:
-        raise RuntimeError("Configure the single-repository GitHub App installation.")
+    app_id = os.environ.get("REPO_SURGEON_FIX_APP_ID")
+    pem = os.environ.get("REPO_SURGEON_FIX_PRIVATE_KEY_PATH")
+    if (app_id is None) != (pem is None) or (app_id is None and config is None):
+        raise RuntimeError("Configure both hosted App credentials or one fixed installation.")
+    slug = os.environ.get("REPO_SURGEON_FIX_APP_SLUG", "reposurgeon")
+    if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", slug):
+        raise RuntimeError("Invalid GitHub App slug.")
     secret = os.environ["REPO_SURGEON_FIX_WEBHOOK_SECRET"].encode()
     image = os.environ["REPO_SURGEON_FIX_TEST_IMAGE"]
     test = source_path(os.environ["REPO_SURGEON_FIX_TEST_FILE"])
     if len(secret) < 32 or not re.fullmatch(r"sha256:[a-f0-9]{64}", image):
         raise RuntimeError("Configure a strong webhook secret and immutable test image ID.")
-    installation = GitHubAppInstallation(config)
-    directory = settings.repository_storage.parent / "fix-bot" / str(config.repository_id)
-    directory.mkdir(parents=True, mode=0o700, exist_ok=True)
-    db_path = directory / "deliveries.sqlite3"
-    with closing(sqlite3.connect(db_path)) as db:
+    base = settings.repository_storage.parent / "fix-bot"
+    hosted = base / "installations" / str(int(app_id)) if app_id else None
+    targets: asyncio.Queue[tuple[int, int]] = asyncio.Queue()
+    scheduled: set[tuple[int, int]] = set()
+
+    def schedule(target: tuple[int, int]) -> None:
+        if target not in scheduled:
+            scheduled.add(target)
+            targets.put_nowait(target)
+
+    def database(target: tuple[int, int]) -> Path:
+        iid, rid = target
+        directory = hosted / str(iid) / str(rid) if hosted else base / str(rid)
+        directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+        return directory / "deliveries.sqlite3"
+
+    def initialize(db: sqlite3.Connection) -> None:
+        db.execute("CREATE TABLE IF NOT EXISTS previews (digest TEXT PRIMARY KEY, test TEXT)")
         db.execute(
             "CREATE TABLE IF NOT EXISTS jobs (comment INTEGER PRIMARY KEY, "
             "pull INTEGER, body TEXT, state TEXT)"
@@ -131,40 +161,55 @@ def create_app() -> FastAPI:
             "CREATE TABLE IF NOT EXISTS approvals (comment INTEGER PRIMARY KEY, "
             "pull INTEGER, digest TEXT)"
         )
-        db.commit()
-    wake = asyncio.Event()
 
-    async def process(bot: FixBot) -> None:
+    async def process(client: httpx.AsyncClient) -> None:
         while True:
-            await wake.wait()
-            wake.clear()
-            while True:
-                with closing(sqlite3.connect(db_path)) as db:
-                    row = db.execute(
-                        "SELECT pull,comment,body FROM jobs WHERE state='pending' "
-                        "ORDER BY comment LIMIT 1"
-                    ).fetchone()
-                if row is None:
-                    break
-                job = Job(*row)
-                try:
-                    await deliver(bot, job, image, test, db_path)
-                    state = "done"
-                except Exception:
-                    # GitHub errors and parser exceptions may contain private source or signed URLs.
-                    logging.getLogger(__name__).error(
-                        "Fix delivery %d failed. Redeliver the owner comment.", job.comment
+            target = await targets.get()
+            scheduled.remove(target)
+            db_path = database(target)
+            with closing(sqlite3.connect(db_path)) as db:
+                initialize(db)
+                row = db.execute(
+                    "SELECT pull,comment,body FROM jobs WHERE state='pending' "
+                    "ORDER BY comment LIMIT 1"
+                ).fetchone()
+            if row is None:
+                continue
+            job = Job(*row)
+            try:
+                credentials = config
+                if app_id and pem:
+                    credentials = GitHubAppSettings(
+                        app_id=int(app_id),
+                        private_key_path=Path(pem),
+                        installation_id=target[0],
+                        repository_id=target[1],
                     )
-                    state = "failed"
-                with closing(sqlite3.connect(db_path)) as db:
-                    db.execute("UPDATE jobs SET state=? WHERE comment=?", (state, job.comment))
-                    db.commit()
+                assert credentials is not None
+                bot = FixBot(client, GitHubAppInstallation(credentials))
+                await deliver(bot, job, image, test, db_path)
+                state = "done"
+            except Exception:
+                logging.getLogger(__name__).error(
+                    "Fix delivery %d failed. Redeliver the owner comment.", job.comment
+                )
+                state = "failed"
+            with closing(sqlite3.connect(db_path)) as db:
+                db.execute("UPDATE jobs SET state=? WHERE comment=?", (state, job.comment))
+                db.commit()
+            schedule(target)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         async with httpx.AsyncClient(timeout=20) as client:
-            worker = asyncio.create_task(process(FixBot(client, installation)))
-            wake.set()
+            if hosted:
+                for path in hosted.glob("*/*/deliveries.sqlite3"):
+                    ids = (path.parent.parent.name, path.parent.name)
+                    if all(part.isascii() and part.isdecimal() for part in ids):
+                        schedule((int(ids[0]), int(ids[1])))
+            elif config:
+                schedule((config.installation_id, config.repository_id))
+            worker = asyncio.create_task(process(client))
             try:
                 yield
             finally:
@@ -172,6 +217,12 @@ def create_app() -> FastAPI:
                 await asyncio.gather(worker, return_exceptions=True)
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+    @app.get("/install")
+    async def install() -> RedirectResponse:
+        return RedirectResponse(
+            f"https://github.com/apps/{slug}/installations/new", status_code=302
+        )
 
     @app.post("/github/events")
     async def events(request: Request) -> Response:
@@ -188,19 +239,30 @@ def create_app() -> FastAPI:
         if request.headers.get("x-github-event") != "issue_comment":
             return Response(status_code=204)
         try:
-            job = owner_job(json.loads(payload), config.repository_id, config.installation_id)
+            event = json.loads(payload)
+            target = (event["installation"]["id"], event["repository"]["id"])
+            if any(type(n) is not int or not 0 < n < 2**63 for n in target):
+                raise ValueError
+            if (
+                hosted is None
+                and config
+                and target != (config.installation_id, config.repository_id)
+            ):
+                return Response(status_code=204)
+            job = owner_job(event, target[1], target[0])
         except KeyError, TypeError, ValueError, AttributeError:
             raise HTTPException(400) from None
         if job is None:
             return Response(status_code=204)
-        with closing(sqlite3.connect(db_path)) as db:
+        with closing(sqlite3.connect(database(target))) as db:
+            initialize(db)
             db.execute(
                 "INSERT INTO jobs(comment,pull,body,state) VALUES (?,?,?,'pending') "
                 "ON CONFLICT(comment) DO UPDATE SET state='pending' WHERE state='failed'",
                 (job.comment, job.pull, job.body),
             )
             db.commit()
-        wake.set()
+        schedule(target)
         return Response(status_code=202)
 
     return app

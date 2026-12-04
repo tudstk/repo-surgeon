@@ -230,6 +230,31 @@ async def test_signed_owner_webhook_only_enqueues_matching_installation(
         with closing(sqlite3.connect(tmp_path / "fix-bot/42/deliveries.sqlite3")) as db:
             assert db.execute("SELECT comment,state FROM jobs").fetchall() == [(36, "pending")]
 
+        monkeypatch.setenv("REPO_SURGEON_FIX_APP_ID", str(app_setup[0].app_id))
+        monkeypatch.setenv("REPO_SURGEON_FIX_PRIVATE_KEY_PATH", str(app_setup[0].private_key_path))
+        hosted = fix_webhook.create_app()
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=hosted), base_url="http://localhost"
+        ) as hosted_client:
+            client = hosted_client
+            response = await client.get("/install?next=https://example.com")
+            assert (
+                response.headers["location"]
+                == "https://github.com/apps/reposurgeon/installations/new"
+            )
+            for iid, rid in ((7, 51), (8, 52)):
+                event["installation"]["id"] = iid
+                event["repository"]["id"] = rid
+                event["comment"]["body"] = "/repo-surgeon preview 11 src/math.test.js"
+                assert await send("wrong") == 401
+                assert await send() == 202
+                path = (
+                    tmp_path
+                    / f"fix-bot/installations/{app_setup[0].app_id}/{iid}/{rid}/deliveries.sqlite3"
+                )
+                with closing(sqlite3.connect(path)) as db:
+                    assert db.execute("SELECT count(*) FROM jobs").fetchone() == (1,)
+
 
 @pytest.mark.anyio
 async def test_webhook_requires_tested_approval_before_apply(tmp_path: Path) -> None:
@@ -263,6 +288,7 @@ async def test_webhook_requires_tested_approval_before_apply(tmp_path: Path) -> 
     db_path = tmp_path / "jobs.db"
     with closing(sqlite3.connect(db_path)) as db:
         db.execute("CREATE TABLE approvals(comment INTEGER PRIMARY KEY,pull INTEGER,digest TEXT)")
+        db.execute("CREATE TABLE previews(digest TEXT PRIMARY KEY,test TEXT)")
 
     async def send(cid: int, body: str) -> str:
         await deliver(bot, Job(3, cid, body), fix.image, fix.test, db_path)

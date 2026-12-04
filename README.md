@@ -4,6 +4,8 @@
 
 **Review pull requests with the surrounding code in view.** Open a GitHub PR, read its diff alongside the repository, and select **Code Review this PR**. Repo Surgeon gives the model the PR title, description, pinned diff and relevant source excerpts so you can judge whether the change solves the stated problem and where it needs work.
 
+[Add RepoSurgeon to a GitHub repository](https://github.com/apps/reposurgeon/installations/new). Select your personal account and choose **Only select repositories**. The fix bot uses PR conversation commands to preview, approve and publish a tested suggestion. [Bot setup and commands](docs/learning/approved-fix-bot.md).
+
 ## Inside the workspace
 
 - **Read the change.** Import a public GitHub repository, browse open or closed pull requests, and switch between unified and side-by-side diffs.
